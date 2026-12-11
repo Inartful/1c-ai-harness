@@ -13,9 +13,9 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from harness.errors import CommandFailedError, ConfigError
+from harness.errors import AuthRequiredError, CommandFailedError, ConfigError
 from harness.services.build import BuildStage, find_ibcmd
 from harness.system.platform import find_platform_dir
 from harness.system.runner import CommandResult, CommandRunner, run
@@ -32,6 +32,10 @@ class Credentials(BaseModel):
 
     user: str | None = None
     password: str | None = None
+    # `ONEC_USR` / `ONEC_PWD`, tried once when the base asks for a user and none was given.
+    # Not used up front: a base without users rejects any `--user`.
+    fallback_user: str | None = Field(default=None, repr=False)
+    fallback_password: str | None = Field(default=None, repr=False)
 
     @classmethod
     def from_env(cls, user: str | None = None, password: str | None = None) -> "Credentials":
@@ -47,7 +51,26 @@ class Credentials(BaseModel):
         return cls(
             user=user if user is not None else os.environ.get("ONEC_IB_USR") or None,
             password=password if password is not None else os.environ.get("ONEC_IB_PWD") or None,
+            fallback_user=os.environ.get("ONEC_USR") or None,
+            fallback_password=os.environ.get("ONEC_PWD") or None,
         )
+
+    def use_fallback(self) -> bool:
+        """Switch to the fallback user when no user is set; return whether it switched."""
+        if self.user or not self.fallback_user:
+            return False
+        self.user = self.fallback_user
+        self.password = self.fallback_password
+        self.fallback_user = None
+        return True
+
+
+_AUTH_HINT = (
+    "the infobase requires a user: set ONEC_IB_USR / ONEC_IB_PWD or pass --ib-user / --ib-pwd"
+)
+_AUTH_FAILED = re.compile(
+    r"Идентификация пользователя не выполнена|User identification failed|not authenticated", re.I
+)
 
 
 class Ibcmd:
@@ -93,7 +116,15 @@ class Ibcmd:
     ) -> CommandResult:
         argv = [str(self.executable), "infobase", *args]
         try:
-            result = self.runner(argv, timeout_s=timeout_s)
+            try:
+                result = self.runner(argv, timeout_s=timeout_s)
+            except AuthRequiredError:
+                if not self.credentials.use_fallback():
+                    raise
+                result = self.runner([*argv, *self._auth()], timeout_s=timeout_s)
+        except AuthRequiredError as exc:
+            msg = f"ibcmd {stage}: {_AUTH_HINT}"
+            raise CommandFailedError(msg) from exc
         except CommandFailedError as exc:
             msg = f"ibcmd {stage} failed: {_ibcmd_errors(str(exc))}"
             raise CommandFailedError(msg) from exc
@@ -272,6 +303,15 @@ class Designer:
         Returns:
             The exit code and decoded `/Out` log.
         """
+        res = self._run_once(args, timeout_s)
+        if res.returncode != 0 and _AUTH_FAILED.search(res.log) and self.credentials.use_fallback():
+            res = self._run_once(args, timeout_s)
+        if res.returncode != 0 and _AUTH_FAILED.search(res.log):
+            log = f"{res.log.strip()}\n{_AUTH_HINT}"
+            res = DesignerResult(returncode=res.returncode, log=log, seconds=res.seconds)
+        return res
+
+    def _run_once(self, args: Sequence[str], timeout_s: float) -> DesignerResult:
         with tempfile.TemporaryDirectory(prefix="harness-designer-") as tmp:
             log = Path(tmp) / "out.log"
             argv = [

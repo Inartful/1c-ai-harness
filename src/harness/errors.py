@@ -21,6 +21,10 @@ class CommandFailedError(HarnessError):
     """Raised when an external command exits with a non-zero code."""
 
 
+class AuthRequiredError(CommandFailedError):
+    """Raised when a command stops at an interactive user/password prompt (stdin is closed)."""
+
+
 class CommandTimeoutError(HarnessError):
     """Raised when an external command exceeds its timeout."""
 

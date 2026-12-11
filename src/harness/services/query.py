@@ -9,15 +9,16 @@ from pathlib import Path
 from pydantic import BaseModel, Field
 
 from harness.errors import ConfigError
-from harness.system.runner import CommandRunner, run
+from harness.system.runner import CommandRunner, clean_powershell_error, run
 
 _QUERY_TIMEOUT_S = 300.0
 
-_PS_TEMPLATE = r"""
+# Connection prologue shared with `harness call`: reads the stdin config, sets `$cfg` and `$conn`.
+PS_CONNECT = r"""
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $ErrorActionPreference = "Stop"
 # Config (with credentials) arrives as ASCII Base64 on stdin, never in the command line.
-$cfgB64 = [Console]::In.ReadToEnd().Trim()
+if (-not $cfgB64) { $cfgB64 = [Console]::In.ReadToEnd().Trim() }
 $rawCfg = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($cfgB64))
 $cfg = $rawCfg | ConvertFrom-Json
 $parts = @()
@@ -34,12 +35,24 @@ $connStr = ($parts -join ";") + ";"
 
 $com = New-Object -ComObject V83.COMConnector
 $conn = $com.Connect($connStr)
+"""
+
+_PS_TEMPLATE = PS_CONNECT + r"""
 $q = $conn.NewObject("Запрос")
 $q.Text = $cfg.query
-$res = $q.Execute()
-$tt = $res.Выгрузить()
 $gp = [Reflection.BindingFlags]::GetProperty
 $im = [Reflection.BindingFlags]::InvokeMethod
+# Late-bound $q.Execute() turns 1C errors into a bare NullReferenceException:
+# call through reflection so the 1C error text (inner COMException) reaches stderr.
+try {
+    $res = $q.GetType().InvokeMember("Выполнить", $im, $null, $q, $null)
+} catch {
+    $e = $_.Exception
+    while ($e.InnerException) { $e = $e.InnerException }
+    [Console]::Error.WriteLine("1C_QUERY_ERROR: " + $e.Message)
+    exit 3
+}
+$tt = $res.GetType().InvokeMember("Выгрузить", $im, $null, $res, $null)
 $colsObj = $tt.GetType().InvokeMember("Колонки", $gp, $null, $tt, $null)
 $colCount = $colsObj.GetType().InvokeMember("Количество", $im, $null, $colsObj, $null)
 $cols = @()
@@ -111,7 +124,7 @@ def encode_config(
     payload = {
         "server": server or "",
         "ref": ref or "",
-        "file": str(file_path) if file_path is not None else "",
+        "file": str(file_path.resolve()) if file_path is not None else "",
         "usr": usr or "",
         "pwd": pwd or "",
         "query": query,
@@ -134,6 +147,38 @@ def _get_env(name: str) -> str | None:
             return str(raw) if raw else None
     except OSError:
         return None
+
+
+def resolve_connection(
+    file_path: Path | None, usr: str | None, pwd: str | None, ssh: str | None
+) -> tuple[str | None, str | None, str | None]:
+    """Resolve user, password and SSH target from arguments and the environment.
+
+    A local file infobase (`file_path`) runs locally unless `ssh` is passed explicitly:
+    `ONEC_SSH` points at the cluster host, not at this machine's files.
+
+    Returns:
+        User, password and SSH target (None for a local run).
+    """
+    resolved_usr = usr if usr is not None else _get_env("ONEC_USR")
+    resolved_pwd = pwd if pwd is not None else _get_env("ONEC_PWD")
+    if ssh is not None:
+        resolved_ssh: str | None = ssh
+    elif file_path is not None:
+        resolved_ssh = None
+    else:
+        resolved_ssh = _get_env("ONEC_SSH")
+    if resolved_ssh in ("", "local", "none"):
+        resolved_ssh = None
+    return resolved_usr, resolved_pwd, resolved_ssh
+
+
+def powershell_argv(encoded: str, ssh: str | None) -> list[str]:
+    """Command line running an `-EncodedCommand` script locally or over SSH."""
+    ps_args = ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
+    if ssh:
+        return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", ssh, *ps_args]
+    return ps_args
 
 
 def run_query(
@@ -172,11 +217,7 @@ def run_query(
         msg = "query text must not be empty"
         raise ConfigError(msg)
 
-    resolved_usr = usr if usr is not None else _get_env("ONEC_USR")
-    resolved_pwd = pwd if pwd is not None else _get_env("ONEC_PWD")
-    resolved_ssh = ssh if ssh is not None else _get_env("ONEC_SSH")
-    if resolved_ssh in ("", "local", "none"):
-        resolved_ssh = None
+    resolved_usr, resolved_pwd, resolved_ssh = resolve_connection(file_path, usr, pwd, ssh)
 
     config = encode_config(
         query=query,
@@ -186,13 +227,17 @@ def run_query(
         usr=resolved_usr,
         pwd=resolved_pwd,
     )
-    ps_args = ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded_script()]
-    argv = (
-        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", resolved_ssh, *ps_args]
-        if resolved_ssh
-        else ps_args
-    )
-    result = runner(argv, timeout_s=_QUERY_TIMEOUT_S, input_text=config + "\n")
+    argv = powershell_argv(encoded_script(), resolved_ssh)
+    result = runner(argv, timeout_s=_QUERY_TIMEOUT_S, input_text=config + "\n", check=False)
+    marker = "1C_QUERY_ERROR: "
+    if marker in result.stderr:
+        detail = result.stderr.split(marker, 1)[1].split("\n", 1)[0]
+        msg = f"1C query error: {detail.strip()}"
+        raise ConfigError(msg)
+    if result.returncode != 0:
+        detail = clean_powershell_error(result.stderr)[-2000:] or result.stderr.strip()[-2000:]
+        msg = f"COMConnector script failed (code {result.returncode}): {detail}"
+        raise ConfigError(msg)
     raw = result.stdout.strip()
     if not raw:
         msg = f"empty response from COMConnector; stderr: {result.stderr.strip()}"

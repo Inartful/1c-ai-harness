@@ -1,15 +1,30 @@
 """Safe execution layer for every external CLI invocation."""
 
+import re
 import shutil
 import subprocess
+import threading
 import time
 from collections.abc import Mapping, Sequence
+from html import unescape
 from pathlib import Path
 from typing import Protocol
 
 from pydantic import BaseModel, ConfigDict
 
-from harness.errors import CommandFailedError, CommandTimeoutError, ToolNotFoundError
+from harness.errors import (
+    AuthRequiredError,
+    CommandFailedError,
+    CommandTimeoutError,
+    ToolNotFoundError,
+)
+
+# Interactive credential prompts: stdin is closed, so a tool that prints one loops forever
+# (ibcmd repeats the prompt endlessly on EOF). Seeing one aborts the run immediately.
+AUTH_PROMPTS = ("Имя пользователя:", "User name:")
+# Runaway output guard: a sane CLI run never prints this much; keep memory and logs bounded.
+MAX_OUTPUT_CHARS = 8_000_000
+_POLL_S = 0.2
 
 
 class CommandResult(BaseModel):
@@ -81,30 +96,35 @@ def run(
     full = (program, *argv[1:])
     start = time.monotonic()
     try:
-        proc = subprocess.run(  # noqa: S603 - shell=False, argv list, resolved executable
+        proc = subprocess.Popen(  # noqa: S603 - shell=False, argv list, resolved executable
             full,
-            capture_output=True,
-            input=input_text,
-            stdin=None if input_text is not None else subprocess.DEVNULL,
+            stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=timeout_s,
             cwd=cwd,
             env=dict(env) if env is not None else None,
-            check=False,
         )
-    except subprocess.TimeoutExpired as exc:
-        msg = f"command timed out after {timeout_s}s: {' '.join(argv)}"
-        raise CommandTimeoutError(msg) from exc
     except OSError as exc:
         msg = f"cannot execute {argv[0]}: {exc}"
         raise CommandFailedError(msg) from exc
+    stdout, stderr, abort = _watch(proc, input_text, timeout_s)
+    if abort == "timeout":
+        msg = f"command timed out after {timeout_s}s: {' '.join(argv)}"
+        raise CommandTimeoutError(msg)
+    if abort == "auth":
+        msg = f"command stopped at a user/password prompt: {' '.join(argv[:3])}"
+        raise AuthRequiredError(msg)
+    if abort == "output":
+        msg = f"command printed over {MAX_OUTPUT_CHARS} chars and was stopped: {' '.join(argv[:3])}"
+        raise CommandFailedError(msg)
     result = CommandResult(
         argv=full,
         returncode=proc.returncode,
-        stdout=proc.stdout,
-        stderr=proc.stderr,
+        stdout=stdout,
+        stderr=stderr,
         duration_s=time.monotonic() - start,
     )
     if check and result.returncode != 0:
@@ -112,3 +132,88 @@ def run(
         msg = f"command failed with code {result.returncode}: {' '.join(argv)}\n{tail}"
         raise CommandFailedError(msg)
     return result
+
+
+def _watch(
+    proc: "subprocess.Popen[str]", input_text: str | None, timeout_s: float
+) -> tuple[str, str, str]:
+    """Collect output while watching for prompts, runaway output and the timeout.
+
+    Returns:
+        stdout, stderr and the abort reason ("" when the process finished by itself).
+    """
+    chunks: dict[str, list[str]] = {"out": [], "err": []}
+    sizes = {"out": 0, "err": 0}
+    flags: dict[str, bool] = {"auth": False}
+
+    def pump(name: str, stream: object) -> None:
+        tail = ""
+        for piece in iter(lambda: stream.read(4096), ""):  # type: ignore[attr-defined]
+            if sizes[name] < MAX_OUTPUT_CHARS:
+                chunks[name].append(piece)
+            sizes[name] += len(piece)
+            window = tail + piece
+            if any(prompt in window for prompt in AUTH_PROMPTS):
+                flags["auth"] = True
+            tail = window[-64:]
+
+    readers = [
+        threading.Thread(target=pump, args=("out", proc.stdout), daemon=True),
+        threading.Thread(target=pump, args=("err", proc.stderr), daemon=True),
+    ]
+    for reader in readers:
+        reader.start()
+    if input_text is not None and proc.stdin is not None:
+        try:
+            proc.stdin.write(input_text)
+            proc.stdin.close()
+        except OSError:
+            pass
+    deadline = time.monotonic() + timeout_s
+    abort = ""
+    while proc.poll() is None:
+        if flags["auth"]:
+            abort = "auth"
+        elif sizes["out"] + sizes["err"] > MAX_OUTPUT_CHARS:
+            abort = "output"
+        elif time.monotonic() > deadline:
+            abort = "timeout"
+        if abort:
+            proc.kill()
+            break
+        time.sleep(_POLL_S)
+    proc.wait()
+    for reader in readers:
+        reader.join(timeout=5)
+    if not abort and flags["auth"] and proc.returncode != 0:
+        abort = "auth"
+    return "".join(chunks["out"]), "".join(chunks["err"]), abort
+
+
+_CLIXML_ERROR = re.compile(r'<S S="Error">(.*?)</S>', re.DOTALL)
+_PS_NOISE = re.compile(
+    r"^(At line:|\+ |строка:|.*\.ps1:\d+ (знак|char):"
+    r"|\s*\+ (CategoryInfo|FullyQualifiedErrorId)|\s*~+\s*$)"
+)
+
+
+def clean_powershell_error(text: str) -> str:
+    """Turn PowerShell CLIXML / error-record noise into the plain error lines.
+
+    Args:
+        text: Raw stderr of `powershell -EncodedCommand ...` (may contain `#< CLIXML`).
+
+    Returns:
+        Error messages only, without progress records, positions and category lines.
+    """
+    found = _CLIXML_ERROR.findall(text)
+    if found:
+        text = "".join(unescape(item).replace("_x000D__x000A_", "\n") for item in found)
+    lines: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or _PS_NOISE.match(stripped) or stripped.startswith("+"):
+            continue
+        if stripped not in lines:
+            lines.append(stripped)
+    return "\n".join(lines)

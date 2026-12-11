@@ -7,13 +7,14 @@ import pytest
 
 from fakes import FakeRunner
 from harness.errors import (
+    AuthRequiredError,
     CommandFailedError,
     CommandTimeoutError,
     LinkError,
     ToolNotFoundError,
 )
 from harness.system.links import LinkResult, create_dir_link, create_file_link
-from harness.system.runner import run
+from harness.system.runner import clean_powershell_error, run
 
 
 def test_run_captures_output() -> None:
@@ -106,3 +107,27 @@ def test_file_link_created_or_copied(tmp_path: Path) -> None:
     else:
         with pytest.raises(LinkError):
             create_file_link(tmp_path / "CLAUDE.md", tmp_path / "AGENTS.md")
+
+
+def test_run_stops_at_credential_prompt() -> None:
+    script = "import sys\nwhile True:\n    sys.stdout.write('User name: ')\n    sys.stdout.flush()"
+    with pytest.raises(AuthRequiredError):
+        run([sys.executable, "-c", script], timeout_s=30)
+
+
+def test_run_passes_stdin_and_reads_both_streams() -> None:
+    script = "import sys; d = sys.stdin.read(); print(d.upper()); print('e', file=sys.stderr)"
+    result = run([sys.executable, "-c", script], timeout_s=30, input_text="abc")
+    assert result.stdout.strip() == "ABC"
+    assert result.stderr.strip() == "e"
+
+
+def test_clean_powershell_error_drops_clixml_noise() -> None:
+    raw = (
+        '#< CLIXML\n<Objs><Obj S="progress"><TN/></Obj>'
+        '<S S="Error">Не найдена лицензия_x000D__x000A_</S>'
+        '<S S="Error">At line:21 char:1_x000D__x000A_</S>'
+        '<S S="Error">+ $conn = $com.Connect($connStr)_x000D__x000A_</S>'
+        '<S S="Error">    + CategoryInfo          : OperationStopped_x000D__x000A_</S></Objs>'
+    )
+    assert clean_powershell_error(raw) == "Не найдена лицензия"

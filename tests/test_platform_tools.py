@@ -8,10 +8,12 @@ import pytest
 
 from dumps import make_base, make_extension
 from fakes import FakeRunner
-from harness.errors import CommandFailedError, ConfigError
+from harness.errors import AuthRequiredError, CommandFailedError, ConfigError
 from harness.services.artifacts import Tools, pack, unpack
 from harness.services.check import parse_report, run_check_changed
 from harness.services.compile import compile_check, parse_check_modules_log
+from harness.services.onec import Credentials, Ibcmd
+from harness.system.runner import CommandResult
 
 LOG = """{ОбщийМодуль.ТоварыСервер.Модуль(2,33)}: Ошибка в выражении
 \tВозврат Х +<<?>> ; (Проверка: Сервер)
@@ -200,3 +202,62 @@ def test_parse_report_and_changed_check(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     assert parse_report(report, tmp_path) == []
+
+
+class _AuthOnceRunner(FakeRunner):
+    """Stops at the credential prompt until a user is passed."""
+
+    def __call__(
+        self,
+        argv: Sequence[str],
+        *,
+        timeout_s: float,
+        cwd: Path | None = None,
+        check: bool = True,
+        input_text: str | None = None,
+    ) -> CommandResult:
+        result = super().__call__(
+            argv, timeout_s=timeout_s, cwd=cwd, check=check, input_text=input_text
+        )
+        if not any(arg.startswith("--user=") for arg in argv):
+            msg = "prompt"
+            raise AuthRequiredError(msg)
+        return result
+
+
+def test_ibcmd_retries_with_fallback_user(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("ONEC_IB_USR", raising=False)
+    monkeypatch.delenv("ONEC_IB_PWD", raising=False)
+    monkeypatch.setenv("ONEC_USR", "admin")
+    monkeypatch.setenv("ONEC_PWD", "secret")
+    runner = _AuthOnceRunner()
+    ib = Ibcmd(
+        tmp_path / "ib",
+        executable=_exe(tmp_path, "ibcmd.exe"),
+        credentials=Credentials.from_env(),
+        runner=runner,
+    )
+    ib.extensions()
+    assert len(runner.calls) == 2
+    assert "--user=admin" in runner.calls[1]
+    ib.extensions()
+    assert "--user=admin" in runner.calls[2]
+
+
+def test_ibcmd_auth_without_fallback_explains(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ("ONEC_IB_USR", "ONEC_IB_PWD", "ONEC_USR", "ONEC_PWD"):
+        monkeypatch.delenv(name, raising=False)
+    runner = _AuthOnceRunner()
+    ib = Ibcmd(
+        tmp_path / "ib",
+        executable=_exe(tmp_path, "ibcmd.exe"),
+        credentials=Credentials.from_env(),
+        runner=runner,
+    )
+    with pytest.raises(CommandFailedError, match="ONEC_IB_USR"):
+        ib.extensions()
+    assert len(runner.calls) == 1

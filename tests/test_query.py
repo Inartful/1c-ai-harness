@@ -69,3 +69,19 @@ def test_run_query_validation_errors(tmp_path: Path) -> None:
         run_query("   ", file_path=tmp_path, runner=FakeRunner())
     with pytest.raises(ConfigError, match="invalid JSON"):
         run_query("ВЫБРАТЬ 1", server="s", ref="r", runner=FakeRunner(stdout="not-json"))
+
+
+def test_run_query_surfaces_1c_error_text() -> None:
+    from harness.system.runner import CommandResult
+
+    def runner(argv: object, **_: object) -> CommandResult:
+        return CommandResult(
+            argv=("powershell",),
+            returncode=3,
+            stdout="",
+            stderr="1C_QUERY_ERROR: {(3, 1)}: Поле не найдено \"Х\"\r\nat line 40",
+            duration_s=0.0,
+        )
+
+    with pytest.raises(ConfigError, match=r"1C query error: .*Поле не найдено"):
+        run_query("ВЫБРАТЬ Х", server="s", ref="r", runner=runner)

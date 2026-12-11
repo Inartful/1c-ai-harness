@@ -12,6 +12,8 @@ from harness.errors import HarnessError
 from harness.report import render_actions, render_check, render_checks, render_stages
 from harness.services.artifacts import ArtifactReport, Tools, create_infobase, pack, unpack
 from harness.services.build import BuildStage, build_workspace
+from harness.services.call import FORMATS as CALL_FORMATS
+from harness.services.call import run_call
 from harness.services.check import run_check, run_check_changed
 from harness.services.compile import ALL_MODES, DEFAULT_MODES, compile_check
 from harness.services.decompile import decompile_cf
@@ -331,9 +333,14 @@ def query(
     usr: Annotated[str | None, typer.Option(help="1C user (or ONEC_USR env).")] = None,
     pwd: Annotated[str | None, typer.Option(help="1C password (or ONEC_PWD env).")] = None,
     ssh: Annotated[str | None, typer.Option(help="SSH target user@host (or ONEC_SSH env).")] = None,
-    json_output: Annotated[bool, typer.Option("--json", help="Emit JSON.")] = True,
+    table: Annotated[
+        bool, typer.Option("--table", help="Print 'a | b' lines instead of JSON (fewer tokens).")
+    ] = False,
 ) -> None:
-    """Run a 1C query against a local or remote infobase via V83.COMConnector (Windows)."""
+    """Run a 1C query against a local or remote infobase via V83.COMConnector (Windows).
+
+    A local `--ib` runs locally even when ONEC_SSH is set (that targets the cluster host).
+    """
     text = query_text or ""
     if query_file is not None:
         if not query_file.is_file():
@@ -351,10 +358,71 @@ def query(
         )
     except HarnessError as exc:
         raise _fail(exc) from exc
-    if json_output:
-        typer.echo(res.model_dump_json(indent=2))
-    else:
-        console.print(f"rows: {len(res.rows)} ({res.seconds}s)")
+    if not table:
+        typer.echo(res.model_dump_json())
+        return
+    typer.echo(" | ".join(res.columns))
+    for row in res.rows:
+        cells = ("" if row.get(col) is None else str(row.get(col)) for col in res.columns)
+        typer.echo(" | ".join(cells))
+    typer.echo(f"rows: {len(res.rows)} ({res.seconds}s)")
+
+
+@app.command("call")
+def call_cmd(
+    target: Annotated[
+        str, typer.Argument(help="Module.Function (or Справочники.Валюты.НайтиПоКоду, ...).")
+    ],
+    arg: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--arg",
+            "-a",
+            help="Positional argument as JSON: 5, \"text\", \"2026-01-31\" (date), "
+            "{\"k\": 1} (Структура), [1, 2] (Массив). Repeat per argument.",
+        ),
+    ] = None,
+    out: Annotated[
+        Path, typer.Option("--out", help="Directory for spreadsheet documents in the result.")
+    ] = Path(),
+    fmt: Annotated[
+        str, typer.Option("--format", help=f"Spreadsheet format: {', '.join(CALL_FORMATS)}.")
+    ] = "xlsx",
+    max_rows: Annotated[int, typer.Option(help="Row limit per value table.")] = 500,
+    server: Annotated[str | None, typer.Option(help="1C cluster server (Srvr).")] = None,
+    ref: Annotated[str | None, typer.Option(help="Infobase name on cluster (Ref).")] = None,
+    file_path: Annotated[Path | None, typer.Option("--ib", help="File infobase path.")] = None,
+    usr: Annotated[str | None, typer.Option(help="1C user (or ONEC_USR env).")] = None,
+    pwd: Annotated[str | None, typer.Option(help="1C password (or ONEC_PWD env).")] = None,
+    ssh: Annotated[str | None, typer.Option(help="SSH target user@host (or ONEC_SSH env).")] = None,
+) -> None:
+    """Call an exported function of a 1C module via V83.COMConnector and print the result.
+
+    Spreadsheet documents in the result are saved to --out (use --format txt to read them
+    as text); everything else is printed as compact JSON.
+    """
+    try:
+        values = [json.loads(item) for item in arg or []]
+    except json.JSONDecodeError as exc:
+        raise _fail(HarnessError(f"--arg is not valid JSON: {exc}")) from exc
+    try:
+        res = run_call(
+            target,
+            values,
+            out_dir=out,
+            fmt=fmt,
+            max_rows=max_rows,
+            server=server,
+            ref=ref,
+            file_path=file_path,
+            usr=usr,
+            pwd=pwd,
+            ssh=ssh,
+        )
+    except HarnessError as exc:
+        raise _fail(exc) from exc
+    typer.echo(json.dumps(res.result, ensure_ascii=False))
+    typer.echo(f"({res.seconds}s)")
 
 
 # --------------------------------------------------------------------------------------
